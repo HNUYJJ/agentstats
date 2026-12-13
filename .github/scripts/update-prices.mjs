@@ -9,9 +9,8 @@
 // Official sources and how they are parsed:
 //   - Anthropic: the docs platform serves raw markdown at <url>.md; the
 //     "## Model pricing" pipe table is parsed (verified 2026-08-29).
-//   - OpenAI: developers.openai.com embeds structured table data in the page;
-//     the "latest-pricing" (standard tier) region is parsed and Batch/Flex/
-//     Priority tier rows are skipped (verified 2026-08-29).
+//   - OpenAI: developers.openai.com embeds the flagship text-token tiers as
+//     separate Astro table props; only Standard base/short-context rows are used.
 //   - Google: ai.google.dev renders one pricing table per model section;
 //     current promotional prices are taken and future scheduled prices are
 //     ignored (verified 2026-08-29).
@@ -136,57 +135,67 @@ function decodeEntities(s) {
   return s.replace(/&quot;/g, '"').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&amp;/g, '&');
 }
 
-function parseOpenAI(html) {
-  const h = decodeEntities(html);
-  const start = h.indexOf('content-switcher-latest-pricing');
-  if (start < 0) throw new Error('openai: standard pricing switcher not found');
-  // the switcher prefix is shared with unrelated component attributes
-  // (content-switcher-root/-selector/...), so bound the region only on the
-  // real section ids, which all end in "-pricing"
-  let end = h.length;
-  const swRe = /content-switcher-([a-z-]*pricing)/g;
-  let sm;
-  while ((sm = swRe.exec(h)) !== null) {
-    if (sm.index <= start) continue;
-    if (sm[1] !== 'latest-pricing') {
-      end = sm.index;
-      break;
-    }
+// Read the table's own structured tier instead of inferring it from nearby
+// labels. In particular, tab controls and hidden tables also contain price data.
+export function parseOpenAI(html) {
+  if (!html.includes('content-switcher-latest-pricing')) {
+    throw new Error('openai: flagship pricing switcher not found');
   }
-  const region = h.slice(start, end);
-
-  // tier markers (Standard/Batch/Flex/Priority sub-tabs) as string literals
-  const markers = [];
-  const tierRe = /\[0,"(standard|batch|flex|priority)"\]/gi;
-  let m;
-  while ((m = tierRe.exec(region)) !== null) markers.push([m.index, m[1].toLowerCase()]);
-  // the first burst of markers is the tab list itself (all tiers within ~1.5k
-  // chars); content markers follow one per tier section
-  let tabListEnd = 0;
-  for (let i = 1; i < markers.length; i++) {
-    if (markers[i][0] - markers[i - 1][0] > 1500) break;
-    tabListEnd = markers[i][0];
+  const tables = [];
+  for (const [tag] of html.matchAll(/<astro-island\b(?:[^"'<>]|"[^"]*"|'[^']*')*>/g)) {
+    if (!/\scomponent-export=(["'])TextTokenPricingTables\1/.test(tag)) continue;
+    const attr = tag.match(/\sprops=(?:"([^"]*)"|'([^']*)')/);
+    if (!attr) throw new Error('openai: text-token table props not found');
+    const props = JSON.parse(decodeEntities(attr[1] ?? attr[2]));
+    if (props.tier?.[0] === 0 && props.tier[1] === 'standard') tables.push(props);
   }
-  const contentMarkers = markers.filter(([pos]) => pos > tabListEnd);
+  if (tables.length !== 1) {
+    throw new Error(`openai: expected one Standard text-token table, got ${tables.length}`);
+  }
+  const [rowType, rows] = tables[0].rows ?? [];
+  if (rowType !== 1 || !Array.isArray(rows)) {
+    throw new Error('openai: malformed Standard text-token rows');
+  }
 
   const out = new Map();
-  const rowRe =
-    /\[0,"([a-zA-Z0-9 .()<>\-]{3,60})"\],\[0,(-|"-"|[\d.]+)\],\[0,(-|"-"|[\d.]+)\],\[0,(-|"-"|[\d.]+)\],\[0,(-|"-"|[\d.]+)\]/g;
-  // a dash cell (missing value) arrives as either - or "-", quoted or not
-  const cell = (s) => (s === '-' || s === '"-"') ? null : Number(s);
-  while ((m = rowRe.exec(region)) !== null) {
-    let tier = 'standard';
-    for (const [pos, t] of contentMarkers) if (pos < m.index) tier = t;
-    if (tier !== 'standard') continue;
-    const name = m[1].replace(/\s*\([^)]*\)\s*/g, ' ').trim(); // drop "(<272K context length)"
-    const input = cell(m[2]);
-    const cached = cell(m[3]);
-    const output = cell(m[5]); // m[4] is the cache-write column
-    if (input === null || output === null) continue;
+  // Astro encodes scalars as [0, value] and arrays as [1, values].
+  const scalar = (cell) => cell?.[0] === 0 ? cell[1] : undefined;
+  const isPrice = (v) => typeof v === 'number' && Number.isFinite(v) && v >= 0;
+  for (const [type, cells] of rows) {
+    if (type !== 1 || !Array.isArray(cells)) {
+      throw new Error('openai: malformed Standard text-token row');
+    }
+    const label = scalar(cells[0]);
+    const raw = typeof label === 'string' ? label : scalar(label?.label);
+    if (typeof raw !== 'string') throw new Error('openai: missing Standard model label');
+    const name = raw.replace(/\s*\([^)]*\)\s*$/, '').trim();
     const key = normalizeModel(name);
     if (!FAMILIES.test(key)) continue;
-    out.set(key, { input, ...(cached !== null ? { cachedInput: cached } : {}), output });
+    if (name !== raw.trim()) {
+      const context = raw.trim().slice(name.length).trim();
+      if (/^\((?:>=?|≥)\s*[\d.]+[km]?\s+context length\)$/i.test(context)) continue;
+      if (!/^\((?:<=?|≤)\s*[\d.]+[km]?\s+context length\)$/i.test(context)) {
+        throw new Error(`openai: unrecognized context annotation for ${raw}`);
+      }
+    }
+
+    // Base table rows are [model, input, cached input, output] or include
+    // cache-write immediately before output. Long-context overrides are not rows.
+    const input = scalar(cells[1]);
+    const cached = scalar(cells[2]);
+    const output = scalar(cells.at(-1));
+    if (![4, 5].includes(cells.length) || !isPrice(input) || !isPrice(output) ||
+        (!isPrice(cached) && cached !== '-' && cached !== null)) {
+      throw new Error(`openai: malformed Standard token prices for ${raw}`);
+    }
+    const price = { input, ...(isPrice(cached) ? { cachedInput: cached } : {}), output };
+    const prev = out.get(key);
+    if (prev && (prev.input !== price.input || prev.cachedInput !== price.cachedInput || prev.output !== price.output)) {
+      throw new Error(`openai: conflicting Standard prices for ${key}`);
+    }
+    out.set(key, price);
   }
+  if (!out.size) throw new Error('openai: no Standard text-token prices parsed');
   return out;
 }
 
@@ -518,7 +527,9 @@ function validate(table, sources) {
   }
 }
 
-main().catch((err) => {
-  console.error(err instanceof Error ? err.message : err);
-  process.exit(1);
-});
+if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  main().catch((err) => {
+    console.error(err instanceof Error ? err.message : err);
+    process.exit(1);
+  });
+}

@@ -20,7 +20,7 @@
   "scripts": {
     "build": "tsc",
     "pretest": "npm run build",
-    "test": "node --test test/pricing.test.js test/adapters.test.js test/install.test.js test/cli.test.js test/mcp.test.js",
+    "test": "node --test test/pricing.test.js test/update-prices.test.js test/adapters.test.js test/install.test.js test/cli.test.js test/mcp.test.js",
     "prepublishOnly": "npm test",
     "dev": "tsc --watch"
   },
