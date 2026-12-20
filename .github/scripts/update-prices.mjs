@@ -11,9 +11,8 @@
 //     "## Model pricing" pipe table is parsed (verified 2026-08-29).
 //   - OpenAI: developers.openai.com embeds the flagship text-token tiers as
 //     separate Astro table props; only Standard base/short-context rows are used.
-//   - Google: ai.google.dev renders one pricing table per model section;
-//     current promotional prices are taken and future scheduled prices are
-//     ignored (verified 2026-08-29).
+//   - Google: AI Studio serves Markdown with one section per model and HTML
+//     pricing tables. Only the Standard tier and base text-token rates are used.
 //
 // These parsers read live vendor pages: when a vendor redesigns, this script
 // fails loudly (by design) and needs its parser updated.
@@ -48,8 +47,8 @@ const SOURCES = [
   {
     id: 'official-google',
     urls: [
+      'https://aistudio.google.com/docs/pricing.md',
       'https://aistudio.google.com/docs/pricing',
-      'https://ai.google.dev/gemini-api/docs/pricing',
     ],
     expect: 'per 1M tokens',
     min: 3,
@@ -202,66 +201,42 @@ export function parseOpenAI(html) {
 // --- Google ------------------------------------------------------------------
 
 function htmlToText(s) {
-  return decodeEntities(s.replace(/<[^>]+>/g, ' ')).replace(/\s+/g, ' ').trim();
+  return decodeEntities(s.replace(/<[^>]+>/g, ' ')).replace(/&nbsp;|\s+/g, ' ').trim();
 }
 
-function parseGoogle(html) {
-  // the page (aistudio.google.com/docs/pricing) is devsite component syntax:
-  // one `## Title {% id="model-id" %}` heading per model, tier tabs
-  // (Standard/Batch/Flex/Priority) rendered with {% tab title="..." %}, and
-  // tables as markdown bullet lists whose rows are separated by `---`.
-  const h = html
-    .replace(/&quot;/g, '"')
-    .replace(/&lt;/g, '<')
-    .replace(/&gt;/g, '>')
-    .replace(/&amp;/g, '&')
-    .replace(/&nbsp;/g, ' ');
-
-  const heads = [...h.matchAll(/^## (.+?)\s*\{%\s*id="([a-z0-9.-]+)"\s*%\}/gm)];
+export function parseGoogle(markdown) {
+  // Headings carry exact model IDs. Keep each tier inside its model section.
+  const sections = markdown.split(/^##[ \t]+/m).slice(1);
   const out = new Map();
-  for (let i = 0; i < heads.length; i++) {
-    const id = heads[i][2];
-    const key = normalizeModel(id);
-    if (!FAMILIES.test(key) || GOOGLE_DENY.test(key)) continue;
+  for (const section of sections) {
+    const id = section.slice(0, section.indexOf('\n')).match(/\{#([a-z0-9.-]+)\}\s*$/)?.[1];
+    if (!id?.startsWith('gemini-') || GOOGLE_DENY.test(id)) continue;
 
-    const start = heads[i].index + heads[i][0].length;
-    const end = i + 1 < heads.length ? heads[i + 1].index : h.length;
-    const section = h.slice(start, end);
-
-    // only the Standard tier tab; Batch/Flex/Priority/Contributor follow
-    const tabMatch = section.match(/\{%\s*tab title="Standard"\s*%\}([\s\S]*?)(?=\{%\s*tab title=|\{%\s*\/tabs\s*%\})/);
-    if (!tabMatch) continue;
-    const tableMatch = tabMatch[1].match(/\{%\s*table\s*%\}([\s\S]*?)\{%\s*\/table\s*%\}/);
-    if (!tableMatch) continue;
-
-    const cleanCell = (s) =>
-      s.replace(/\[([^\]]+)\]\([^)]*\)/g, '$1').replace(/\{%[\s\S]*?%\}/g, ' ').replace(/\s+/g, ' ').trim();
+    const table = section.match(/^Standard[ \t]*\r?\n\s*<table\b[^>]*>([\s\S]*?)<\/table>/m)?.[1];
+    if (!table) continue;
+    const rows = [...table.matchAll(/<tr\b[^>]*>([\s\S]*?)<\/tr>/gi)].map(([, row]) =>
+      [...row.matchAll(/<t[hd]\b[^>]*>([\s\S]*?)<\/t[hd]>/gi)].map(([, cell]) => htmlToText(cell))
+    );
+    const header = rows[0];
+    if (header?.length !== 3 || !/^paid tier,\s*per 1m tokens in usd$/i.test(header[2])) continue;
 
     let input = null;
     let cached = null;
     let output = null;
-    let perMTok = false;
-    for (const row of tableMatch[1].split(/^  ---\s*$/m)) {
-      const cells = row.split(/\n\s+\* ?/).map(cleanCell).filter(Boolean);
-      if (!cells.length) continue;
-      const label = cells[0].toLowerCase();
-      if (cells.some((c) => /per 1m tokens/i.test(c))) {
-        perMTok = true; // header row: gate for token-priced models
-        continue;
-      }
-      // paid tier is the last cell; first $ value = base price (long-context
-      // surcharges and future scheduled prices are ignored)
-      const paid = cells[cells.length - 1];
+    for (const [label, , paid] of rows.slice(1).filter((row) => row.length === 3)) {
+      // The first rate is the base text/short-context rate; don't use a later
+      // modality, future scheduled rate, or hourly cache-storage charge.
+      if (!/^\$\s*\d/.test(paid) || /^\$[\d.]+\s*\/\s*[\d,]+\s*tokens per hour/i.test(paid)) continue;
       const price = parseUSD(paid);
-      if (price === null) continue;
-      if (label.startsWith('input price')) input = price;
-      else if (label.startsWith('output price')) output = price;
-      else if (label.startsWith('context caching')) cached = price;
+      if (/^input price\b/i.test(label)) input = price;
+      else if (/^output price\b/i.test(label)) output = price;
+      else if (/^context caching price\b/i.test(label)) cached = price;
     }
-    if (!perMTok || input === null || output === null) continue;
-    if (!out.has(key)) {
-      out.set(key, { input, ...(cached !== null ? { cachedInput: cached } : {}), output });
-    }
+    if (input === null || output === null) continue;
+    const key = normalizeModel(id);
+    const price = { input, ...(cached !== null ? { cachedInput: cached } : {}), output };
+    if (out.has(key)) throw new Error('google: duplicate Standard token prices for ' + key);
+    out.set(key, price);
   }
   return out;
 }
@@ -393,24 +368,24 @@ function parsePrevTable(text) {
 async function main() {
   const sections = [];
   for (const src of SOURCES) {
-    let text = null;
+    let map;
     let usedUrl = '';
     const attempts = [];
     for (const url of src.urls) {
       try {
-        text = await fetchText(url, src.expect);
+        const parsed = src.parse(await fetchText(url, src.expect));
+        if (parsed.size < src.min) {
+          throw new Error('only ' + parsed.size + ' models parsed (expected >= ' + src.min + ') - page layout changed?');
+        }
+        map = parsed;
         usedUrl = url;
         break;
       } catch (err) {
-        attempts.push(`- ${url}: ${err instanceof Error ? err.message : String(err)}`);
+        attempts.push('- ' + url + ': ' + (err instanceof Error ? err.message : String(err)));
       }
     }
-    if (text === null) {
-      throw new Error(`${src.id}: all ${src.urls.length} source(s) failed - run did NOT write anything\n${attempts.join('\n')}`);
-    }
-    const map = src.parse(text);
-    if (map.size < src.min) {
-      throw new Error(`${src.id}: only ${map.size} models parsed (expected >= ${src.min}) - page layout changed?`);
+    if (!map) {
+      throw new Error(src.id + ': all ' + src.urls.length + ' source(s) failed - run did NOT write anything\n' + attempts.join('\n'));
     }
     sections.push({ id: src.id, url: usedUrl, map });
     console.log(`${src.id}: ${map.size} models (${usedUrl})`);
