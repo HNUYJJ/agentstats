@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { parseOpenAI } from '../.github/scripts/update-prices.mjs';
+import { parseGoogle, parseOpenAI } from '../.github/scripts/update-prices.mjs';
 import { eventCost } from '../dist/pricing.js';
 
 // A small, offline fixture matching the shapes served by the pricing page.
@@ -51,4 +51,36 @@ test('OpenAI rejects missing or ambiguous Standard tables and conflicting rows',
     v, row('gpt-6.3-astra', 16, 0.8, 20, 80),
   ]))), /conflicting Standard prices/);
   assert.throws(() => parseOpenAI(page(table('standard', [row('gpt-6.3-astra', 8, 0.4)]))), /malformed Standard token prices/);
+});
+
+function googleTier(tier, rows, unit = 'per 1M tokens in USD') {
+  return tier + '\n\n<table><thead><tr><th>Feature</th><th>Free Tier</th><th>Paid Tier, ' +
+    unit + '</th></tr></thead><tbody>' + rows.map(([label, paid], i) => {
+      const tag = i === 0 ? 'th' : 'td';
+      return '<tr><' + tag + '>' + label + '</' + tag + '><' + tag +
+        '>Free of charge</' + tag + '><' + tag + '>' + paid + '</' + tag + '></tr>';
+    }).join('') + '</tbody></table>\n';
+}
+
+test('Google reads only Standard paid base token prices from model sections', () => {
+  const standard = googleTier('Standard', [
+    ['Input price', '$0.75 through December 31.\n$1.50 starting January 1.'],
+    ['Output price (including thinking tokens)', '$3.75 through December 31.\n$7.50 starting January 1.'],
+    ['Context caching price', '$0.075 (text)\n$0.15 (audio)\n$1.00 / 1,000,000 tokens per hour'],
+  ]);
+  const batch = googleTier('Batch', [['Input price', '$0.25'], ['Output price', '$2.50']]);
+  const priority = googleTier('Priority', [['Input price', '$2.00'], ['Output price', '$8.00']]);
+  const md = '## Gemini Flash {#gemini-3.8-flash}\n\n' + batch + '\n' + standard + '\n' + priority;
+  assert.deepEqual([...parseGoogle(md)], [['gemini-3-8-flash', { input: 0.75, cachedInput: 0.075, output: 3.75 }]]);
+});
+
+test('Google ignores non-token tables, non-text models, and storage-only cache prices', () => {
+  const rows = [['Input price', '$1.50'], ['Output price', '$7.50']];
+  const standard = googleTier('Standard', [...rows, ['Context caching price', '$1.00 / 1,000,000 tokens per hour']]);
+  const md = '## Valid model {#gemini-helium}\n' + standard +
+    '\n## Different unit {#gemini-unit-test}\n' + googleTier('Standard', rows, 'per request') +
+    '\n## TTS {#gemini-tts}\n' + standard +
+    '\n## No Standard {#gemini-batch-only}\n' + googleTier('Batch', rows);
+  assert.deepEqual([...parseGoogle(md)], [['gemini-helium', { input: 1.5, output: 7.5 }]]);
+  assert.throws(() => parseGoogle(md + '\n## Duplicate {#gemini-helium}\n' + standard), /duplicate Standard/);
 });
